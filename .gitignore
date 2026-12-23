@@ -1,0 +1,17 @@
+# macOS
+.DS_Store
+
+# Build output
+/download
+*.o
+
+# Files downloaded by the client (saved in the current directory)
+*.iso
+
+# Python cache (test harness)
+__pycache__/
+*.pyc
+
+# Course material and laboratory guide (not published)
+Trabalho_*.pdf
+Lab\ 2*.pdf
