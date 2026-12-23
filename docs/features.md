@@ -38,7 +38,8 @@ It downloads exactly one file and saves it in the current working directory.
 
 - Replies are reassembled from the byte stream, so a reply split across TCP
   segments, or several replies in one segment, are handled.
-- Multi-line replies (`ddd-` ... `ddd `) are consumed as one reply.
+- Multi-line replies (lines starting with `ddd-` and ending with `ddd`,
+  followed by a space) are consumed as one reply.
 - Writes are repeated until the whole buffer is sent and reads are retried on
   `EINTR`; `SIGPIPE` is ignored so a server that dies during a transfer produces
   an error message instead of a crash.
