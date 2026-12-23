@@ -1,0 +1,479 @@
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[a4paper,margin=2cm]{geometry}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{graphicx}
+\graphicspath{{figures/}}
+\usepackage{float}
+\usepackage{tikz}
+\usetikzlibrary{positioning}
+\usepackage{parskip}
+\usepackage[hidelinks]{hyperref}
+\usepackage{titlesec}
+
+\titleformat{\section}{\large\bfseries}{\thesection}{0.6em}{}
+\titlespacing*{\section}{0pt}{6pt}{2pt}
+\titleformat{\subsection}{\normalsize\bfseries}{\thesubsection}{0.5em}{}
+\titlespacing*{\subsection}{0pt}{4pt}{1.5pt}
+
+\setlist[itemize]{leftmargin=1.2em,itemsep=1pt,topsep=1.5pt,parsep=1pt}
+\setlist[enumerate]{leftmargin=1.5em,itemsep=0.8pt,topsep=1.5pt,parsep=1pt}
+
+\newcommand{\ph}[1]{\textcolor{red!75!black}{\textbf{[#1]}}}
+\newcommand{\code}[1]{\texttt{\small #1}}
+\newcommand{\file}[1]{\texttt{\footnotesize #1}}
+\newenvironment{cmd}{\begin{flushleft}\ttfamily\small}{\end{flushleft}}
+
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{1.8pt}
+\linespread{0.98}
+\sloppy
+\setlength{\emergencystretch}{2em}
+\widowpenalty=10000
+\clubpenalty=10000
+\brokenpenalty=10000
+\hypersetup{
+  pdftitle={RCOM Laboratory 2: FTP Download Application and Network Configuration and Analysis},
+  pdfauthor={Lucas Almeida e Silva Tavares; Pedro Mestre Ribeiro; Pedro Pombo de Carvalho Pinto Ribeiro; Gustavo Neto Pinho}
+}
+\pagestyle{plain}
+
+\begin{document}
+
+% ---------------------------------------------------------------- title
+\begin{center}
+{\LARGE\bfseries Laboratory 2\par}
+\vspace{2pt}
+{\large FTP Download Application and Network Configuration and Analysis\par}
+\vspace{8pt}
+\begin{tabular}{c@{\hspace{2.5cm}}c}
+Lucas Almeida e Silva Tavares & Pedro Mestre Ribeiro\\
+\texttt{up202407709} & \texttt{up202400103}\\[2pt]
+Pedro Pombo de Carvalho Pinto Ribeiro & Gustavo Neto Pinho\\
+\texttt{up202406919} & \texttt{up202407098}
+\end{tabular}\\[6pt]
+Computer Networks (RCOM), Faculty of Engineering, University of Porto\\
+2026/2027, Group 6
+\end{center}
+
+% ---------------------------------------------------------------- summary
+\section*{Summary}
+This report documents the two parts of Laboratory 2 of Computer Networks. Part~1 presents the design and implementation of \code{download}, a minimal FTP client written in C: it parses RFC~1738 \code{ftp://} URLs, resolves the server name with \code{gethostbyname}, opens the RFC~959 control connection, authenticates, enters passive mode, opens the data connection, retrieves one file and stores it in the current working directory. Part~2 describes the configuration and analysis of a small IP network built in the laboratory: two layer-2 broadcast domains implemented as bridges in a switch, a Linux router, a commercial router with NAT, DNS and the study of the TCP connections opened by the application. For each experiment the report states the objectives, the main configuration commands and the relevant packet-level results, and answers the questions of the laboratory guide.
+\vspace{2pt}
+\par\textbf{Keywords:} FTP, TCP, sockets, ARP, ICMP, bridging, routing, NAT, DNS, congestion control.
+
+% ---------------------------------------------------------------- intro
+\section{Introduction}
+The laboratory work has two complementary goals. The first is to build a real application-layer protocol client, which forces us to deal with name resolution, the socket API, the textual nature of application protocols and the two-connection structure of FTP. The second is to configure, from scratch, the network that such an application needs, and to observe, at packet level, the mechanisms studied in the theoretical lectures: ARP, IP forwarding, ICMP, NAT, DNS and TCP.
+
+The report is organised in two parts, following the laboratory guide~[8]. Section~\ref{sec:part1} describes the architecture of the download application and reports a successful download. Section~\ref{sec:part2} covers experiments~1 to~6 of the laboratory guide, each with its own topology, configuration and analysis. Section~\ref{sec:concl} presents the conclusions, followed by the references and the annexes. Packet-level results are taken from the captures described in Annex~C; parameters that were configured but not captured are identified as such. The work follows the laboratory guide~[8].
+
+% ---------------------------------------------------------------- part 1
+\section{Part 1: Download application}\label{sec:part1}
+
+\subsection{Architecture}
+The program implements a single use case, with the URL syntax of RFC~1738~[2]:
+\begin{cmd}
+download ftp://[<user>[:<password>]@]<host>[:<port>]/<url-path>
+\end{cmd}
+It downloads exactly one file, saves it in the current working directory under the last component of the URL path, and terminates. Every failure is reported together with the phase that failed, and the exit status encodes that phase (\code{2} to \code{11}), which makes the failing phase easy to identify. The phases run in a fixed sequence over the two connections, and the exit code identifies the first one that failed:
+\par\vspace{-3pt}{\small\centering
+\begin{tabular}{@{}ll@{\hspace{2.4em}}ll@{}}
+\toprule
+Code & Failing phase & Code & Failing phase\\
+\midrule
+2 & URL parsing (RFC~1738) & 7 & passive mode (\code{PASV} / 227 reply)\\
+3 & DNS resolution & 8 & data connection\\
+4 & socket creation & 9 & file request (\code{RETR})\\
+5 & control connection & 10 & data transfer\\
+6 & login & 11 & file save\\
+\bottomrule
+\end{tabular}\par}\vspace{-2pt}
+Exit code 0 means success and exit 1 is a usage error.
+
+The URL is parsed according to RFC~1738: the \code{ftp://} scheme is mandatory; the authority may contain a user and a password (defaults \code{anonymous} and \code{anonymous@}), a host (name or IPv4 literal) and an optional port (default \code{21}); the path is percent-decoded and may end in \code{;type=a} or \code{;type=i} (ASCII or binary, binary being the default); \code{;type=d} is rejected because directory listings are outside the use case. The host name is resolved with \code{gethostbyname} and the first IPv4 address is used, the same approach as the \code{getip.c} example; the socket calls follow the Berkeley sockets API~[7].
+
+Two TCP connections are used, as FTP~[1] requires. The control connection is opened by the client to server port 21 and carries CRLF-terminated commands and three-digit replies. The data connection is opened by the client to the endpoint announced in the reply to \code{PASV} (address $h_1.h_2.h_3.h_4$, port $p_1\cdot256+p_2$); this is what passive mode means, and it is also what allows the client to work behind NAT, since no inbound connection to the client is needed. The data connection exists only for the duration of one transfer, and its contents are copied in a read/write loop until the server closes it.
+
+
+\subsection{Robustness aspects}
+The implementation deliberately handles the details that a naive client gets wrong. Replies are read from the byte stream line by line, so a reply split across several TCP segments, or several replies arriving in one segment, are reassembled correctly. Multi-line replies, which start with \code{ddd-} and end with \code{ddd~}, are consumed as a single reply. Writes are repeated until the whole buffer is sent, and reads are retried on \code{EINTR}. Data are transferred in binary mode with \code{TYPE I} and written with \code{fwrite}, and the end of the file is detected by the server closing the data connection (read returning zero), after which the client waits for the \code{226} reply. \code{SIGPIPE} is ignored so that a server that dies during the transfer produces an error message instead of killing the process. The client only supports IPv4, which is enough for the laboratory environment.
+
+\subsection{Successful download}
+The demonstration used the command
+\begin{cmd}
+./download ftp://rcom:rcom@ftp.netlab.fe.up.pt/ftp/pub/teste.txt
+\end{cmd}
+The path names the file through two directories, so the client sent \code{CWD ftp} and \code{CWD pub} before \code{RETR teste.txt}. The file was saved in the current directory with 6 bytes, matching the size announced by the server. An earlier attempt with an incorrect password was rejected with \code{530 Login incorrect}, and the client reported the login phase, which confirms the error handling. The complete session output is reproduced in Annex~A. Figure~\ref{fig:ftp} shows the capture: the control connection to port 21 (with \code{USER}, \code{PASS}, \code{PASV}, \code{RETR} and the corresponding replies) and the data connection opened by the client to port 43519, where the six bytes are transferred and the server closes the connection.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{fig_ftp.png}
+\caption{Wireshark capture of the successful download of \texttt{teste.txt} (control connection on port 21 and passive data connection on port 43519).}
+\label{fig:ftp}
+\end{figure}
+
+% ---------------------------------------------------------------- part 2
+\section{Part 2: Network configuration and analysis}\label{sec:part2}
+
+\subsection{Testbed}
+All experiments use the topology of Figure~\ref{fig:topology}, with $Y=6$: subnets \code{172.16.60.0/24} and \code{172.16.61.0/24}, hosts \code{tux63}, \code{tux64} and \code{tux62}, the commercial router \code{RC}, the lab network \code{172.16.1.0/24} with the FTP server \code{172.16.1.10} and the lab gateway \code{172.16.1.254}, and the management network \code{10.227.20.0/24}, which carries the DNS service and, through \code{RLAB}, the path to the Internet. At layer~2 the three tuxes are attached to the same switch; its ports are split between \code{bridge60} (tux63 and the first interface of tux64) and \code{bridge61} (the second interface of tux64, tux62 and the second interface of RC), so tux62 and RC connect to bridge61 in parallel with tux64. Table~\ref{tab:addr} lists the addresses used; MAC addresses are the ones written down during the first class.
+
+\begin{figure}[H]
+\centering
+\begin{tikzpicture}[font=\small,
+  box/.style={draw,rounded corners,minimum width=1.32cm,minimum height=0.56cm},
+  net/.style={font=\scriptsize},
+  bus/.style={line width=1.5pt}]
+% ---------- switch with the two bridges ----------
+\draw[dashed,rounded corners=3pt] (-0.15,1.75) rectangle (7.55,4.55);
+\node[net,anchor=north east] at (7.45,4.5) {switch};
+\draw[bus] (0.15,4.0) -- (4.9,4.0);
+\node[net,anchor=north] at (2.4,3.95) {bridge60 --- 172.16.60.0/24};
+\draw[bus] (0.15,2.6) -- (7.3,2.6);
+\node[net,anchor=north] at (3.7,2.55) {bridge61 --- 172.16.61.0/24};
+% ---------- hosts ----------
+\node[box] (t63) at (1.15,5.2) {tux63};
+\node[box] (t64) at (3.55,5.2) {tux64};
+\node[box] (t62) at (2.0,1.0) {tux62};
+\node[box] (rc)  at (6.4,1.0) {RC};
+\draw (t63.south) -- (1.15,4.0);
+\node[net,anchor=east] at (1.08,4.2) {.1};
+\draw (t64.south) -- (3.55,4.0);
+\node[net,anchor=east] at (3.48,4.2) {.254};
+\draw (t64.east) -- (5.55,5.2) -- (5.55,2.6);
+\node[net,anchor=west] at (5.62,4.4) {.253};
+\draw (t62.north) -- (2.0,2.6);
+\node[net,anchor=west] at (2.06,2.0) {.1};
+\draw (rc.north) -- (6.4,2.6);
+\node[net,anchor=west] at (6.46,2.0) {.254};
+% ---------- RC connections ----------
+\draw[bus] (8.0,3.6) -- (15.2,3.6);
+\node[net,anchor=south] at (11.6,3.63) {172.16.1.0/24 --- FTP 172.16.1.10, gateway 172.16.1.254};
+\draw (rc.east) -- (8.0,1.0) -- (8.0,3.6);
+\node[net,anchor=west] at (8.1,2.3) {.61};
+\draw[dashed,line width=1.2pt] (-0.15,0.15) -- (12.4,0.15);
+\node[net,anchor=north] at (5.7,0.10) {10.227.20.0/24 --- DNS 10.227.20.3, RLAB 10.227.20.254, Internet};
+\draw[dashed] (rc.south) -- (6.4,0.15);
+\node[net,anchor=west] at (6.46,0.40) {.69};
+\end{tikzpicture}
+\caption{Logical topology used in Part~2 ($Y=6$); labels show the last octet of each address. The three tuxes and RC connect in parallel to the switch, whose ports are split between bridge60 (tux63, tux64.\code{if\_e1}) and bridge61 (tux64.\code{if\_e2}, tux62, RC.\code{ether2}); RC reaches the lab network (FTP server and gateway) through \code{ether1} and the management network (DNS, RLAB) through its management interface.}
+\label{fig:topology}
+\end{figure}
+
+\begin{table}[H]
+\centering\small
+\caption{IPv4 and MAC addresses configured on the bench. The captures cover the 172.16.60.0/24 subnet and the path to the FTP server.}
+\label{tab:addr}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Host / interface & IPv4 address & MAC address\\
+\midrule
+tux63, \code{if\_e1} & 172.16.60.1/24 & 8c:90:2d:fd:9a:47\\
+tux64, \code{if\_e1} & 172.16.60.254/24 & ec:75:0c:c2:17:49\\
+tux64, \code{if\_e2} & 172.16.61.253/24 & ec:75:0c:c2:17:4a\\
+tux62, \code{if\_e1} & 172.16.61.1/24 & 8c:90:2d:fd:9a:48\\
+RC, \code{ether2} & 172.16.61.254/24 & 48:8f:5a:2b:3c:02\\
+RC, \code{ether1} & 172.16.1.61/24 & 48:8f:5a:2b:3c:01\\
+RC, management & 10.227.20.69/24 & n/a\\
+lab gateway & 172.16.1.254/24 & n/a\\
+RLAB & 10.227.20.254/24 & n/a\\
+FTP server & 172.16.1.10/24 & n/a\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Experiment 1: Configure an IP network}
+\textbf{Objectives and configuration.} Connect tux63 and tux64 to the switch, assign addresses to their \code{if\_e1} interfaces, verify connectivity and study the ARP and ICMP exchanges:
+\begin{cmd}
+ifconfig if\_e1 172.16.60.1/24 up \quad (tux63)\\
+ifconfig if\_e1 172.16.60.254/24 up \quad (tux64)\\
+ping -c 2 172.16.60.254 \\
+arp -a \quad ; \quad arp -d 172.16.60.254 \quad ; \quad route -n
+\end{cmd}
+Wireshark was started on \code{tux63.if\_e1} before deleting the ARP entry and pinging again. The capture shows the ARP request and reply followed by two Echo requests and replies, with round-trip times of 0.18 ms and 0.25 ms (Figure~\ref{fig:exp1} in Annex~C).
+
+\textbf{Answers to the guide questions.}
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item \textbf{What are ARP packets and what are they used for?} ARP (RFC~826~[5]) maps an IPv4 address to a MAC address on the local link. A request is broadcast asking who owns a given IP address; the owner answers with a unicast reply carrying its MAC address. The result is stored in the ARP cache and used to build the Ethernet frame, since Ethernet delivers frames by MAC address and not by IP address.
+\item \textbf{What are the MAC and IP addresses of ARP packets and why?} In the request, the source MAC is tux63's NIC, the destination MAC is the broadcast address \code{ff:ff:ff:ff:ff:ff}, the sender IP is 172.16.60.1 and the target IP is 172.16.60.254; the target MAC is unknown (all zeros). In the reply, source and destination MAC are the NICs of tux64 and tux63 and both IP fields are filled. The request must be broadcast because the sender does not know which station owns the target IP; the reply can be unicast because the request already carried the sender's MAC address.
+\item \textbf{What packets does the ping command generate?} ICMP Echo Request (RFC~792~[6], type~8, code~0) and, for each request, an ICMP Echo Reply (type~0, code~0), encapsulated in IPv4 and then in Ethernet.
+\item \textbf{What are the MAC and IP addresses of the ping packets?} The IP addresses are 172.16.60.1 (source) and 172.16.60.254 (destination) in both directions, swapped in the reply. The MAC addresses are those of the two NICs, tux63 and tux64, resolved by ARP; because both hosts are on the same layer-2 segment there is no router and the MAC addresses are those of the endpoints.
+\item \textbf{How to determine if a receiving Ethernet frame is ARP, IP or ICMP?} By the EtherType field of the Ethernet header: \code{0x0806} identifies ARP and \code{0x0800} identifies IPv4. Inside IPv4, the Protocol field identifies the payload: \code{1} is ICMP, \code{6} is TCP and \code{17} is UDP. Wireshark decodes these fields and allows filters such as \code{arp} and \code{icmp}.
+\item \textbf{How to determine the length of a receiving frame?} Ethernet~II has no length field: the length is measured by the network interface and reported by the capture tool (frame length including the 14-byte header, normally excluding the 4-byte FCS). It can also be derived from the IPv4 Total Length plus the Ethernet header; frames shorter than 60 bytes are padded to 60 bytes (64 bytes including the FCS, which is normally not captured).
+\item \textbf{What is the loopback interface and why is it important?} It is the virtual interface associated with \code{127.0.0.0/8} (host address \code{127.0.0.1}, usually named \code{lo}). Packets sent to it never leave the host, which allows a host to communicate with itself, to test the protocol stack and to reach services bound to localhost without any network interface. It is normally up and it is the reason why \code{localhost} works even when the machine is disconnected.
+\end{enumerate}
+
+\subsection{Experiment 2: Two bridges in a switch}
+\textbf{Objectives and configuration.} tux62 was connected to the switch and configured with 172.16.61.1/24. Two bridges were created with the RouterOS CLI~[9] and the ports of the three tuxes were moved from the default bridge:
+\begin{cmd}
+/interface bridge add name=bridge60 \\
+/interface bridge add name=bridge61 \\
+/interface bridge port remove [find interface=ether2] \\
+/interface bridge port remove [find interface=ether3] \\
+/interface bridge port remove [find interface=ether4] \\
+/interface bridge port remove [find interface=ether5] \\
+/interface bridge port add bridge=bridge60 interface=ether2 \\
+/interface bridge port add bridge=bridge60 interface=ether3 \\
+/interface bridge port add bridge=bridge61 interface=ether4 \\
+/interface bridge port add bridge=bridge61 interface=ether5
+\end{cmd}
+where \code{ether2} is the port of tux63, \code{ether3} the port of tux64.\code{if\_e1}, \code{ether4} the port of tux64.\code{if\_e2} and \code{ether5} the port of tux62. STP was not needed. Broadcast pings were then sent from tux63 and from tux62, with the capture running at tux63.
+
+\textbf{Answers to the guide questions.}
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item \textbf{How to configure bridgeY0 (bridge60 in our setup)?} Create the bridge with \code{/interface bridge add name=bridge60}, remove the relevant ports from the default bridge and add them to the new bridge with \code{/interface bridge port add bridge=bridge60 interface=...}. The addresses of the hosts are configured on the hosts, not on the bridge; the bridge behaves as a layer-2 switch.
+\item \textbf{How many broadcast domains are there? How can you conclude it from the logs?} There are two, one per bridge. The capture taken at tux63 during the broadcast from tux63 contains seven Echo requests to 172.16.60.255 (packets 107, 109, 112, 114, 117, 119 and 124; destination MAC \code{ff:ff:ff:ff:ff:ff}) and the seven unicast replies from 172.16.60.254 to 172.16.60.1 (frames 108, 110, 113, 115, 118, 120 and 125); the capture taken at tux63 during the broadcast from tux62 contains no ICMP packet to 172.16.61.255. Broadcast frames are therefore confined to each bridge, and the only connection between the two domains is the layer-3 forwarding done by tux64. The capture is reproduced in Figure~\ref{fig:exp2a} in Annex~C.
+\end{enumerate}
+
+\subsection{Experiment 3: A router in Linux}
+\textbf{Objectives and configuration.} The second interface of tux64 was configured and tux64 was turned into a router; the other hosts received routes for the remote subnet:
+\begin{cmd}
+ifconfig if\_e2 172.16.61.253/24 up \\
+sysctl -w net.ipv4.ip\_forward=1 \\
+sysctl -w net.ipv4.icmp\_echo\_ignore\_broadcasts=0 \\
+iptables -P FORWARD ACCEPT \quad ; \quad iptables -F FORWARD \\
+ip route add 172.16.61.0/24 via 172.16.60.254 \quad (tux63)\\
+ip route add 172.16.60.0/24 via 172.16.61.253 \quad (tux62)
+\end{cmd}
+Pings were sent from tux63 to 172.16.60.254, 172.16.61.253 and 172.16.61.1, first with captures at tux63 and then with two instances of Wireshark at tux64 (one per interface) after clearing the ARP caches.
+
+\textbf{Answers to the guide questions.}
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item \textbf{What routes are there in the tuxes? What is their meaning?} tux63 has the connected route 172.16.60.0/24 and a static route to 172.16.61.0/24 via 172.16.60.254; tux62 has the connected route 172.16.61.0/24 and a static route to 172.16.60.0/24 via 172.16.61.253; tux64 has the two connected routes, 172.16.60.0/24 on \code{if\_e1} and 172.16.61.0/24 on \code{if\_e2}. A connected route describes a directly attached subnet; a static route gives the next hop for a remote subnet; the gateway is the address that must be reached on the link. No default route is needed for the forwarding between the two subnets.
+\item \textbf{What information does an entry of the forwarding table contain?} The destination network and prefix length, the next-hop gateway (or the outgoing interface for connected routes), the outgoing interface, the metric and administrative flags. The router selects the entry with the longest prefix that matches the destination (IPv4 forwarding, RFC~791~[4]).
+\item \textbf{What ARP messages, and associated MAC addresses, are observed and why?} tux63 sends an ARP request for 172.16.60.254 (its gateway) even when the final destination is tux62, and tux64 answers with the MAC of \code{if\_e1}; on the other side, tux64 sends an ARP request for 172.16.61.1 and tux62 answers with the MAC of its NIC. tux63 never learns the MAC address of tux62: the destination MAC is rewritten at every hop, while the IP addresses stay the same.
+\item \textbf{What ICMP packets are observed and why?} Echo Request and Echo Reply for each ping, with the TTL decremented by tux64 when it forwards the packet. In this experiment no ICMP Redirect is expected: the packets are either delivered locally or forwarded out through the other interface. The Redirect would appear only in Experiment~4, where RC receives a packet on \code{ether2} and forwards it back through the same interface and would then send an ICMP Redirect (type~5) to tux62; no Redirect packet was captured in our logs.
+\item \textbf{What are the IP and MAC addresses associated to ICMP packets and why?} The IP addresses are always the source and final destination hosts, because IP is end-to-end. The MAC addresses change at each hop: on the first link they belong to tux63 and tux64.\code{if\_e1}, on the second link to tux64.\code{if\_e2} and tux62. This is exactly the service provided by ARP and by the forwarding process.
+\end{enumerate}
+
+\subsection{Experiment 4: Commercial router and NAT}
+\textbf{Objectives and configuration.} RC was connected to the lab network on \code{ether1} (172.16.1.61/24, directly on the subnet of the FTP server --- the Echo Replies in Figure~\ref{fig:exp4} arrive with TTL~62, i.e. two routers away) and to \code{bridge61} on \code{ether2} (172.16.61.254/24); its management address (10.227.20.69/24) is on the DNS network. Static routes, the default route and NAT were configured through the serial console~[9]:
+\begin{cmd}
+/ip address add address=172.16.1.61/24 interface=ether1 \quad (RC, lab network)\\
+/ip route add dst-address=0.0.0.0/0 gateway=172.16.1.254 \quad (RC, default route)\\
+/ip route add dst-address=172.16.60.0/24 gateway=172.16.61.253 \quad (RC)\\
+ip route add 172.16.61.0/24 via 172.16.60.254 \quad (tux63)\\
+ip route add 172.16.1.0/24 via 172.16.60.254 \quad (tux63)\\
+ip route add 172.16.1.0/24 via 172.16.61.254 \quad (tux64)\\
+ip route add 172.16.60.0/24 via 172.16.61.254 \quad (tux62, redirect phase)\\
+ip route add 172.16.1.0/24 via 172.16.61.254 \quad (tux62)\\
+/ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade\\
+/ip firewall nat disable 0    \# test with NAT disabled
+\end{cmd}
+On the Linux hosts the corresponding routes were added. For the redirect test, tux62 was configured to reach 172.16.60.0/24 through RC (172.16.61.254) instead of tux64. Figure~\ref{fig:exp4} shows the Echo requests and replies captured at tux63 with NAT enabled.
+
+\textbf{Answers to the guide questions.}
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item \textbf{How to configure a static route in a commercial router?} With \code{/ip route add dst-address=<prefix> gateway=<next-hop>} (optionally with a distance/metric), and verify the result with \code{/ip route print}. The route is stored in the forwarding table and used when it is the most specific match for the destination.
+\item \textbf{What are the paths followed by the packets, with and without ICMP redirect enabled, and why?} With the route through RC, the packet goes tux62 $\rightarrow$ RC $\rightarrow$ tux64 $\rightarrow$ tux63. RC receives it on \code{ether2} and forwards it out through the same interface (towards tux64), so it sends an ICMP Redirect to tux62 announcing 172.16.61.253 as a better gateway. If redirects are disabled (\code{accept\_redirects=0}) the sub-optimal path is kept; if they are enabled and there is no route through tux64, tux62 installs a host route via 172.16.61.253 and the following packets go directly tux62 $\rightarrow$ tux64 $\rightarrow$ tux63. After the test the route through tux64 was restored. The \code{traceroute} output confirms the change: with redirects disabled the first hop was 172.16.61.254 (RC) and the second was 172.16.61.253 (tux64); after the redirect was accepted, the first hop became 172.16.61.253 and the packets no longer passed through RC. The Redirect packet itself is not present in the captures we kept.
+\item \textbf{How to configure NAT in a commercial router?} With a source-NAT rule, for example \code{/ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade}, optionally restricted with \code{src-address=172.16.60.0/24,172.16.61.0/24}. The rule translates the source address of packets leaving through the WAN interface.
+\item \textbf{What does NAT do?} It rewrites the source IP address (and, for masquerade, the source port) of outgoing packets to the router's address and keeps a translation table; on the return path it reverses the translation before delivering the packet to the internal host. This allows several private hosts to share one public address and hides the internal addressing, at the cost of breaking end-to-end transparency.
+\item \textbf{What happens when tux63 pings the FTP server with NAT disabled? Why?} The echo request leaves RC with the private source address 172.16.60.1. The request may reach the server, but the reply is addressed to a private address that the lab infrastructure (the lab gateway and RLAB) has no route back to, so it is discarded and the ping fails with 100\% packet loss. For this test NAT was disabled with \code{/ip firewall nat disable 0}; this test was not captured. With NAT enabled the source is translated to 172.16.1.61, the reply returns to RC and is translated back to tux63, and the ping succeeds.
+\end{enumerate}
+
+\subsection{Experiment 5: DNS}
+\textbf{Objectives and configuration.} The DNS resolver 10.227.20.3 was configured on the three hosts and name resolution was tested:
+\begin{cmd}
+echo "nameserver 10.227.20.3" > /etc/resolv.conf \\
+ping www.fe.up.pt \quad ; \quad getent hosts www.fe.up.pt
+\end{cmd}
+Resolution was tested with \code{ping} and \code{getent hosts}.
+
+\textbf{Answers to the guide questions.}
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item \textbf{How to configure the DNS service in a host?} By listing the resolver in \code{/etc/resolv.conf} (\code{nameserver 10.227.20.3}, optionally a \code{search} domain) or through the network manager; the configuration is checked with \code{getent hosts} or by pinging a name.
+\item \textbf{What packets are exchanged by DNS and what information is transported?} A query and a response over UDP port 53 (TCP is used only for large answers or zone transfers). The query carries a transaction identifier, flags (including Recursion Desired), the question with the name, type (A, AAAA, etc.) and class (IN). The response repeats the identifier, sets the reply flags, and carries the answer records (A or AAAA addresses, possibly after a CNAME chain) with their TTL, plus authority and additional sections. In the experiment, the resolver returned the address of the name; the exchange consists of an A query and the corresponding response from 10.227.20.3.
+\end{enumerate}
+
+\subsection{Experiment 6: TCP connections}
+\textbf{Objectives and configuration.} The client was compiled on tux63 and run on the small file while a capture was running (Figure~1). For the TCP study, the large file was transferred with the standard \code{ftp} client:
+\begin{cmd}
+gcc -Wall -Wextra -O2 -o download download.c \\
+./download ftp://rcom:rcom@ftp.netlab.fe.up.pt/ftp/pub/teste.txt \\
+ftp ftp.netlab.fe.up.pt \\
+get pub/ubuntu-26.04-desktop-amd64.iso
+\end{cmd}
+The second capture covers the transfer of the 6\,518\,974\,464-byte ISO image; it does not contain the \code{CWD} commands of our client, so it was produced by a standard FTP client and is used only to analyse the TCP data connection. The transfer was captured in two windows: the first 0.365 s (21.8 MB) and a second window 47.6 s after the start of the first one (start to start), when about 2.9 GB had already been transferred. The capture was stopped and the control connection later received \code{426 Transfer aborted. Data connection closed}. No capture of two simultaneous transfers was obtained.
+
+\textbf{Answers to the guide questions.}
+\begin{enumerate}[label=\textbf{Q\arabic*.}]
+\item \textbf{How many TCP connections are opened by your FTP application?} Two per successful transfer: the control connection (client ephemeral port to server port 21) and the data connection (client ephemeral port to the port announced in the \code{227} reply). The failed login attempt opened only a control connection. The DNS exchange is UDP, not TCP.
+\item \textbf{In what connection is the FTP control information transported?} In the control connection, on port 21: commands such as \code{USER}, \code{PASS}, \code{TYPE}, \code{CWD}, \code{PASV}, \code{RETR} and \code{QUIT}, and the corresponding three-digit replies. The data connection carries only the file contents.
+\item \textbf{What are the phases of a TCP connection?} Establishment with the three-way handshake (SYN, SYN+ACK, ACK), data transfer with acknowledgements, and termination with FIN/ACK in each direction followed by the final ACK. In the successful download the data connection is closed by the server when the file ends (the client sees EOF) and the control connection is closed after \code{QUIT}; in the large transfer the client aborted, which produced RST segments and the \code{426} reply.
+\item \textbf{How does the ARQ TCP mechanism work? What are the relevant TCP fields?} TCP (RFC~793~[3]) numbers the bytes of the stream. The Sequence Number identifies the first byte of the segment in the sender's byte stream and the Acknowledgment Number is the next byte the receiver expects, so acknowledgements are cumulative. A lost segment is retransmitted when the retransmission timer expires, or earlier after duplicate ACKs (fast retransmit); SACK options report the out-of-order blocks that were received. The relevant fields are the sequence and acknowledgement numbers, the flags (ACK, SYN, FIN, RST), the window and the checksum. In the captures the numbers advance cumulatively and the mechanism was exercised: after duplicate acknowledgements with SACK announced gaps, three segments were retransmitted (frames 2032, 3699 and 4785; 30\,408 bytes in total, about 0.14\% of the 21.8 MB) and one arrived out of order (frame 3701). Window scaling (RFC~7323) is negotiated in the handshake: the Window field of the SYN and SYN-ACK segments is never scaled, so the values 64\,240 B (client) and 65\,160 B (server) are raw; the negotiated scales ($2^{10}$ and $2^{7}$) apply only to the windows that follow, where the client's field of 63 represents 64\,512 B and the server's 510 represents 65\,280 B --- the 64 KiB order of magnitude seen in the small download. The same field can also represent megabytes (during the ISO transfer the client's window grew to about 2.4 MB). The RST segments sent when the large transfer was aborted carry Win=0.
+\item \textbf{How does the TCP congestion control mechanism work? What are the relevant fields? How did the throughput evolve?} The sender keeps a congestion window that grows exponentially during slow start and linearly during congestion avoidance, and is reduced when loss is detected (multiplicative decrease), producing the characteristic sawtooth. The window itself is not carried in a header field --- it is inferred from the number of unacknowledged bytes (\emph{bytes in flight}) and studied with the Wireshark TCP stream graphs, as in Figure~\ref{fig:tcpseq}; the loss events are the ones that Wireshark flags in its analysis (duplicate ACK, retransmission, out-of-order). The measured round-trip time is about 0.5 ms (467~$\mu$s between SYN and SYN-ACK), so about twenty RTTs fit in one 10 ms bin: the first bin of Figure~\ref{fig:throughput} already starts at 361 Mbit/s and cannot show the beginning of the transfer. The time-sequence graph shows it instead: after the handshake the data in flight roughly doubles every RTT during the first milliseconds (slow start), filling the bandwidth-delay product of the path (a few tens of kB) after two or three RTTs. From then on the transfer runs near the rate the path sustains, oscillating around 471 Mbit/s on average with the largest bin at 532 Mbit/s; the three losses were repaired with about 30\,kB of retransmissions (0.14\% of the bytes) without a visible drop of the rate, which is what fast retransmit with SACK predicts. The evolution is consistent with the TCP congestion control mechanism; the last bin is partial because the capture was stopped.
+\item \textbf{Is the throughput of a TCP data connection disturbed by the appearance of a second TCP connection? How?} No second simultaneous transfer was captured, so this effect was not measured. The two connections would share the bottleneck link: the throughput of the first would fall when the second starts, typically to about half if the sharing is fair, and both would oscillate as their congestion windows react to queue occupancy and loss. This is the behaviour expected from TCP congestion control, but it is not supported by our captures.
+\end{enumerate}
+
+% ---------------------------------------------------------------- conclusions
+\section{Conclusions}\label{sec:concl}
+The laboratory combined the implementation of an application protocol with the configuration and observation of the network that supports it. The FTP client showed that a correct implementation depends on small details: CRLF line termination, multi-line replies, partial reads and writes, the passive-mode endpoint announced in the \code{227} reply, and the fact that the data connection is opened by the client. The network experiments made the theoretical mechanisms visible: ARP resolves the next hop, MAC addresses are rewritten at every hop while IP addresses remain end-to-end, bridges define broadcast domains, routers forward between them and ICMP Redirect exposes sub-optimal paths; NAT, while enabled, rewrites addresses and ports and thereby breaks end-to-end transparency, and disabling it exposes the opposite effect --- the replies addressed to private RFC~1918 addresses cannot be routed back and connectivity fails; DNS resolves names over UDP, and TCP combines ARQ with congestion control, which explains the evolution of the throughput. The main difficulties were interpreting the passive-mode endpoint and the ICMP Redirect events, and relating the TCP sequence and acknowledgement evolution to the congestion window; the measured throughput of the data connection was about 471 Mbit/s.
+
+% ---------------------------------------------------------------- refs
+\section*{References}
+\begin{enumerate}[label={[\arabic*]},leftmargin=2.2em]
+\item J. Postel, J. Reynolds, \emph{File Transfer Protocol (FTP)}, RFC 959, IETF, 1985.
+\item T. Berners-Lee, L. Masinter, M. McCahill, \emph{Uniform Resource Locators (URL)}, RFC 1738, IETF, 1994.
+\item J. Postel, \emph{Transmission Control Protocol}, RFC 793, IETF, 1981.
+\item J. Postel, \emph{Internet Protocol}, RFC 791, IETF, 1981.
+\item D. Plummer, \emph{An Ethernet Address Resolution Protocol}, RFC 826, IETF, 1982.
+\item J. Postel, \emph{Internet Control Message Protocol}, RFC 792, IETF, 1981.
+\item B. Hall, \emph{Beej's Guide to Network Programming Using Internet Sockets}, 2023.
+\item M. Ricardo, F. B. Teixeira, E. N. Almeida, \emph{Lab 2: Computer Networks}, Laboratory Guide v7.2, FEUP, 2026/2027.
+\item MikroTik, \emph{RouterOS Documentation: Bridging and Switching, NAT}, 2026.
+\end{enumerate}
+
+% ---------------------------------------------------------------- annexes
+\appendix
+\renewcommand{\thesection}{Annex~\Alph{section}:}
+\section{Session output}
+The terminal output of the successful download is reproduced below. Lines beginning with \texttt{>} are commands sent by the client and lines beginning with \texttt{<} are the replies received from the server; the indented line is the passive endpoint printed by the client.
+{\small
+\begin{verbatim}
+< 220 ProFTPD Server (Debian) [::ffff:172.16.1.10]
+> USER rcom
+< 331 Password required for rcom
+> PASS rcom
+< 230 User rcom logged in
+> TYPE I
+< 200 Type set to I
+> CWD ftp
+< 250 CWD command successful
+> CWD pub
+< 250 CWD command successful
+> PASV
+< 227 Entering Passive Mode (172,16,1,10,169,255).
+  passive data endpoint 172.16.1.10:43519
+> RETR teste.txt
+< 150 Opening BINARY mode data connection for teste.txt (6 bytes)
+< 226 Transfer complete
+> QUIT
+< 221 Goodbye.
+saved "teste.txt" (6 bytes) from ftp.netlab.fe.up.pt:21
+\end{verbatim}
+}
+
+\section{Configuration commands}
+{\small
+\begin{verbatim}
+# tux63
+ifconfig if_e1 172.16.60.1/24 up
+ip route add 172.16.61.0/24 via 172.16.60.254
+ip route add 172.16.1.0/24 via 172.16.60.254
+
+# tux64 (router)
+ifconfig if_e1 172.16.60.254/24 up
+ifconfig if_e2 172.16.61.253/24 up
+sysctl -w net.ipv4.ip_forward=1
+sysctl -w net.ipv4.icmp_echo_ignore_broadcasts=0
+iptables -P FORWARD ACCEPT
+iptables -F FORWARD
+ip route add 172.16.1.0/24 via 172.16.61.254
+
+# tux62
+ifconfig if_e1 172.16.61.1/24 up
+ip route add 172.16.1.0/24 via 172.16.61.254
+ip route add 172.16.60.0/24 via 172.16.61.253      # normal route (Exp. 3)
+ip route replace 172.16.60.0/24 via 172.16.61.254  # redirect phase, via RC
+# ip route replace 172.16.60.0/24 via 172.16.61.253  # restored after the test
+
+# RC (RouterOS)
+/ip address add address=172.16.61.254/24 interface=ether2    # bridge61
+/ip address add address=172.16.1.61/24 interface=ether1      # lab network
+# management interface: 10.227.20.69/24 (management network)
+/ip route add dst-address=0.0.0.0/0 gateway=172.16.1.254     # default route
+/ip route add dst-address=172.16.60.0/24 gateway=172.16.61.253
+/ip firewall nat add chain=srcnat out-interface=ether1 action=masquerade
+/ip firewall nat disable 0    # test with NAT disabled
+
+# switch (RouterOS)
+/interface bridge add name=bridge60
+/interface bridge add name=bridge61
+/interface bridge port remove [find interface=ether2]
+/interface bridge port remove [find interface=ether3]
+/interface bridge port remove [find interface=ether4]
+/interface bridge port remove [find interface=ether5]
+/interface bridge port add bridge=bridge60 interface=ether2
+/interface bridge port add bridge=bridge60 interface=ether3
+/interface bridge port add bridge=bridge61 interface=ether4
+/interface bridge port add bridge=bridge61 interface=ether5
+\end{verbatim}
+}
+
+\section{Wireshark captures}
+\setcounter{figure}{0}
+\renewcommand{\thefigure}{C.\arabic{figure}}
+\renewcommand{\theHfigure}{C.\arabic{figure}}
+\setcounter{table}{0}
+\renewcommand{\thetable}{C.\arabic{table}}
+\renewcommand{\theHtable}{C.\arabic{table}}
+The capture files used in this report are listed in Table~\ref{tab:captures}. Figures~\ref{fig:exp1} to~\ref{fig:tcpseq} show the packet lists and the TCP graphs extracted from them.
+
+{\footnotesize
+\begin{table}[H]
+\centering
+\caption{Capture files delivered with the report.}
+\label{tab:captures}
+\begin{tabular}{@{}p{6.4cm}p{1.3cm}p{7.8cm}@{}}
+\toprule
+File & Exp. & Relevant content\\
+\midrule
+\file{exp1-arp-icmp.pcapng} & 1 & ARP request/reply and two ICMP pings\\
+\file{exp2-bacst60-tux63.pcapng} & 2 & seven broadcasts to 172.16.60.255 at tux63\\
+\file{exp2-bacst61-tux63.pcapng} & 2 & broadcast from tux62 not seen at tux63\\
+\file{exp4-nat-on.pcapng} & 4 & pings to the FTP server, replies with TTL 62\\
+\file{exp6-ftp-download.pcapng} & 1, 6 & successful download of \code{teste.txt}\\
+\file{exp6\_tcp\_transferencias.pcapng} & 6 & first 0.365 s of the ISO transfer, 21.8 MB\\
+\file{exp6\_tcp\_final.pcapng} & 6 & second window 47.6 s later, 14.4 MB, aborted\\
+\bottomrule
+\end{tabular}
+\end{table}
+}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_exp1.png}
+\caption{ARP request/reply and two ICMP exchanges of Experiment 1.}
+\label{fig:exp1}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_exp2.png}
+\caption{The seven broadcast requests sent by tux63 to 172.16.60.255 and the seven unicast replies, captured at tux63 (Experiment 2). The capture taken during the broadcast from tux62 contains no ICMP packet to 172.16.61.255.}
+\label{fig:exp2a}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_exp4.png}
+\caption{Echo requests to the FTP server and replies with TTL 62, captured at tux63 with NAT enabled (Experiment 4); the TTL of the replies (64 minus two hops, RC and tux64) confirms that RC is directly attached to the 172.16.1.0/24 network. The address translation takes place on RC and is not visible in this capture.}
+\label{fig:exp4}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=0.8\textwidth]{fig_throughput.png}
+\caption{Throughput of the TCP data connection of the large transfer (standard FTP client), in 10 ms bins of \code{tcp.len} aligned with the first data segment. The mean is about 471 Mbit/s and the largest bin reaches 532 Mbit/s; the dotted lines mark the three retransmissions (frames 2032, 3699 and 4785) and the last bin is partial because the capture was stopped.}
+\label{fig:throughput}
+\end{figure}
+
+\begin{figure}[H]
+\centering
+\includegraphics[width=\textwidth]{fig_tcpseq.png}
+\caption{TCP time-sequence graph of the data connection of the large transfer (equivalent to the Wireshark TCP Stream Graph, rebuilt from the capture): (a) the whole first window --- the sequence advances linearly at a nearly constant rate, and the marks show the retransmissions (frames 2032, 3699 and 4785) and the out-of-order segment (frame 3701); (b) the first four milliseconds, where the data in flight doubles roughly every RTT (slow start).}
+\label{fig:tcpseq}
+\end{figure}
+
+
+\subsection*{Note on the TCP analysis}
+The values in Figures~\ref{fig:throughput} and~\ref{fig:tcpseq} were computed from the capture fields \texttt{frame.time}, \texttt{tcp.seq}, \texttt{tcp.ack} and \texttt{tcp.len}; the 10 ms bins of Figure~\ref{fig:throughput} are aligned with the first data segment of the transfer and use only the TCP payload (counting the frame headers as well, the largest bin is about 535 Mbit/s), and the time-sequence view corresponds to Wireshark's TCP stream graph. The retransmissions were listed with \texttt{tshark -Y tcp.analysis.retransmission} (frames 2032, 3699 and 4785) and the out-of-order segment with \texttt{tcp.analysis.out\_of\_order} (frame 3701). The window values were read from \texttt{tcp.window\_size\_value} and \texttt{tcp.options.wscale.shift}: 64\,240 with scale 10 at the client and 65\,160 with scale 7 at the server; after the handshake the same fields carry 63 and 510.
+
+\end{document}
